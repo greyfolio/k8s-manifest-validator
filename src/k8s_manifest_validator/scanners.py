@@ -1,6 +1,6 @@
 """Kubeconform and Trivy adapters, using normalized per-object YAML files."""
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 import json
@@ -37,11 +37,22 @@ def tool_version(binary: str, args: list[str], timeout: int = 15) -> str | None:
         return None
 
 
-def _manifest_paths(directory: Path, manifests: list[Manifest]) -> dict[str, TempFile]:
+def _manifest_paths(directory: Path, manifests: list[Manifest], *,
+                    omit_null_crd_timestamp: bool = False) -> dict[str, TempFile]:
     mapping: dict[str, TempFile] = {}
     for idx, obj in enumerate(manifests):
         name = f"manifest-{idx:07d}.yaml"
-        positions = write_manifest(directory / name, obj)
+        scanner_manifest = obj
+        if (omit_null_crd_timestamp and obj.kind == "CustomResourceDefinition"
+                and obj.api_version.startswith("apiextensions.k8s.io/")):
+            metadata = obj.data.get("metadata")
+            # The API server accepts null here, but Kubeconform's strict schema rejects it.
+            if (isinstance(metadata, dict) and "creationTimestamp" in metadata
+                    and metadata["creationTimestamp"] is None):
+                metadata = metadata.copy()
+                del metadata["creationTimestamp"]
+                scanner_manifest = replace(obj, data={**obj.data, "metadata": metadata})
+        positions = write_manifest(directory / name, scanner_manifest)
         mapping[name] = TempFile(obj, positions)
     return mapping
 
@@ -148,7 +159,7 @@ def kubeconform_findings(manifests: list[Manifest], config: Config,
                     kubernetes_versions=[version], category="scanner_error"))
         if selected:
             directory = workspace / ("kubernetes-" + version)
-            mapping = _manifest_paths(directory, selected)
+            mapping = _manifest_paths(directory, selected, omit_null_crd_timestamp=True)
             findings.extend(_run_kubeconform(directory, mapping, cache.root / "kubernetes" / version,
                                               version, config.affected("kubernetes", version),
                                               "kubernetes", config))

@@ -1,6 +1,7 @@
 import json
 import subprocess
 import pytest
+import yaml
 from pathlib import Path
 from k8s_manifest_validator.config import Config, Target
 from k8s_manifest_validator.inventory import load_manifests
@@ -52,6 +53,55 @@ def test_kubeconform_deduplicates_version_runs(
     for finding in result:
         assert finding.gateway_api_versions == ["1.2.1"]
         assert finding.affected_targets == ["ocp-a"]
+
+
+def test_kubeconform_omits_only_null_crd_creation_timestamp(config, monkeypatch, tmp_path):
+    from k8s_manifest_validator import schemas, scanners
+
+    config.targets = [Target("cluster", "1.31.0", ())]
+    source = tmp_path / "manifests.yaml"
+    source.write_text("""apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: null-timestamp
+  creationTimestamp: null
+spec:
+  example:
+    metadata:
+      creationTimestamp: null
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: non-null-timestamp
+  creationTimestamp: invalid
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: config
+  creationTimestamp: null
+""", encoding="utf-8")
+    manifests, _ = load_manifests(str(source), set())
+    monkeypatch.setattr(schemas, "_download", lambda url: b'{"type":"object"}')
+    scanned = {}
+
+    def fake_run(args, timeout):
+        resources = []
+        for path in Path(args[-1]).glob("*.yaml"):
+            document = yaml.safe_load(path.read_text(encoding="utf-8"))
+            scanned[document["metadata"]["name"]] = document
+            resources.append({"filename": str(path), "status": "VALID"})
+        return subprocess.CompletedProcess(args, 0, json.dumps({"resources": resources}), "")
+
+    monkeypatch.setattr(scanners, "_run", fake_run)
+    findings = kubeconform_findings(manifests, config, SchemaCache(config.cache_dir), tmp_path / "work")
+    assert findings == []
+    assert "creationTimestamp" not in scanned["null-timestamp"]["metadata"]
+    assert scanned["null-timestamp"]["spec"]["example"]["metadata"] == {"creationTimestamp": None}
+    assert scanned["non-null-timestamp"]["metadata"]["creationTimestamp"] == "invalid"
+    assert scanned["config"]["metadata"]["creationTimestamp"] is None
+    assert manifests[0].data["metadata"]["creationTimestamp"] is None
 
 
 def test_unsupported_gateway_kind(manifest_file, gateway_bundle, config, monkeypatch, tmp_path):
