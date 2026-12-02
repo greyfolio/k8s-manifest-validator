@@ -96,12 +96,15 @@ def _run_kubeconform(directory: Path, mapping: dict[str, TempFile], schema_direc
             continue
         mf = tmp.manifest
         is_error = status in ("ERROR", "SKIPPED")
-        errs = resource.get("validationErrors") or []
-        if not errs:
-            errs = [{"path": "", "msg": resource.get("msg") or f"Kubeconform status: {status}"}]
+        resource_message = resource.get("msg")
+        errs = resource.get("validationErrors") or [{}]
         for issue in errs:
-            message = str(issue.get("msg") or resource.get("msg") or status)
-            pointer = _resolve_pointer(mf, str(issue.get("path") or ""), message)
+            issue_message = issue.get("msg")
+            pointer = _resolve_pointer(mf, str(issue.get("path") or ""),
+                                       str(issue_message or resource_message or ""))
+            message = str(issue_message or resource_message or f"Kubeconform status: {status}")
+            if resource_message and issue_message:
+                message = f"{resource_message}\n{issue_message}"
             if status == "SKIPPED":
                 message = "Kubeconform skipped a resource that was expected to have a schema"
             f = Finding("K8S_SCHEMA_INVALID" if category == "kubernetes" else "GATEWAY_SCHEMA_INVALID",

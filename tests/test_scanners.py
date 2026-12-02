@@ -9,7 +9,13 @@ from k8s_manifest_validator.schemas import SchemaCache
 from k8s_manifest_validator.scanners import kubeconform_findings, trivy_findings, is_failure
 
 
-def test_kubeconform_deduplicates_version_runs(manifest_file, gateway_bundle, config, monkeypatch, tmp_path):
+@pytest.mark.parametrize("validation_errors", [[], [
+    {"path": "/spec/rules/0", "msg": "additionalProperties 'matches' not allowed"},
+    {"path": "/metadata", "msg": "validation failed"},
+]])
+def test_kubeconform_deduplicates_version_runs(
+    manifest_file, gateway_bundle, config, monkeypatch, tmp_path, validation_errors
+):
     config.gateway_bundles = {"1.2.1": gateway_bundle, "1.3.0": gateway_bundle}
     manifests, _ = load_manifests(str(manifest_file), set())
     cache = SchemaCache(config.cache_dir, gateway_bundles=config.gateway_bundles)
@@ -24,7 +30,7 @@ def test_kubeconform_deduplicates_version_runs(manifest_file, gateway_bundle, co
             if src_dir.name == "gateway-1.2.1":
                 resources.append({"filename": str(file), "kind": "HTTPRoute", "version": "gateway.networking.k8s.io/v1",
                                   "status": "INVALID", "msg": "Additional property invalid is not allowed",
-                                  "validationErrors": [{"path": "/spec/rules/0", "msg": "additionalProperties 'matches' not allowed"}]})
+                                  "validationErrors": validation_errors})
             else:
                 resources.append({"filename": str(file), "status": "VALID"})
         return subprocess.CompletedProcess(args, 1 if src_dir.name == "gateway-1.2.1" else 0,
@@ -32,10 +38,20 @@ def test_kubeconform_deduplicates_version_runs(manifest_file, gateway_bundle, co
     monkeypatch.setattr(scanners, "_run", fake_run)
     result = kubeconform_findings(manifests, config, cache, tmp_path / "work")
     assert len(calls) == 4  # 2 distinct K8s + 2 distinct Gateway API versions
-    assert len(result) == 1
-    assert result[0].gateway_api_versions == ["1.2.1"]
-    assert result[0].affected_targets == ["ocp-a"]
-    assert result[0].source["line"] == 18  # Source location for spec.rules[0].matches
+    resource_message = "Additional property invalid is not allowed"
+    if validation_errors:
+        assert [finding.message for finding in result] == [
+            f"{resource_message}\nadditionalProperties 'matches' not allowed",
+            f"{resource_message}\nvalidation failed",
+        ]
+        assert [finding.field for finding in result] == ["/spec/rules/0/matches", "/metadata"]
+        assert result[0].source["line"] == 18
+    else:
+        assert [finding.message for finding in result] == [resource_message]
+        assert result[0].field is None
+    for finding in result:
+        assert finding.gateway_api_versions == ["1.2.1"]
+        assert finding.affected_targets == ["ocp-a"]
 
 
 def test_unsupported_gateway_kind(manifest_file, gateway_bundle, config, monkeypatch, tmp_path):
